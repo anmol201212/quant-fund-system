@@ -20,6 +20,7 @@ VIX futures, not Close. Every price this module returns is Settle.
 from dataclasses import dataclass
 from datetime import date
 from io import StringIO
+from math import isfinite
 from typing import Optional, Tuple
 
 import pandas as pd
@@ -46,16 +47,16 @@ class VixFuturesQuote:
     open_interest: Optional[int]
 
 
-def fetch_contract_settle(contract_expiration: date) -> VixFuturesQuote:
-    """Fetches the CBOE CSV for one contract (identified by its
-    expiration date, per vix_futures_calendar.vix_futures_expiration)
-    and returns its MOST RECENT trading day's settle price.
+def fetch_contract_settle(
+    contract_expiration: date, as_of: Optional[date] = None
+) -> VixFuturesQuote:
+    """Return the last settlement on or before as_of (default today).
 
-    Raises VixFuturesProviderError on any fetch/parse failure, or if the
-    CSV comes back with zero rows (e.g. a contract that hasn't started
-    trading yet, or a URL for a date that isn't actually a real
-    expiration) — never silently returns a stale/zero price.
+    The expiration identifies the file. Its last row can be months
+    after the requested session. This cutoff is by trade date only,
+    so it does not establish when an intraday caller knew the price.
     """
+    as_of = as_of or date.today()
     url = CBOE_VX_CSV_URL.format(expiration=contract_expiration.isoformat())
     try:
         response = requests.get(url, timeout=REQUEST_TIMEOUT_SECONDS)
@@ -78,14 +79,34 @@ def fetch_contract_settle(contract_expiration: date) -> VixFuturesQuote:
             f"(contract may not be listed yet)"
         )
 
-    df["Trade Date"] = pd.to_datetime(df["Trade Date"]).dt.date
-    latest = df.sort_values("Trade Date").iloc[-1]
+    if not {"Trade Date", "Settle"}.issubset(df.columns):
+        raise VixFuturesProviderError(
+            f"VIX futures CSV for {contract_expiration} requires Trade Date and Settle"
+        )
+
+    dates = pd.to_datetime(df["Trade Date"], errors="coerce")
+    eligible = dates[dates <= pd.Timestamp(as_of)]
+    if eligible.empty:
+        raise VixFuturesProviderError(
+            f"No settlement for {contract_expiration} on or before {as_of}"
+        )
+
+    # Pick the session first. A bad price for that session must not
+    # silently move the observation back to an older trading day.
+    idx = eligible.idxmax()
+    latest = df.loc[idx]
+    trade_date = dates[idx].date()
+    settle = pd.to_numeric(latest["Settle"], errors="coerce")
+    if not isfinite(settle) or settle <= 0:
+        raise VixFuturesProviderError(
+            f"Invalid settlement for {contract_expiration} on {trade_date}"
+        )
 
     oi = latest.get("Open Interest")
     return VixFuturesQuote(
         contract_expiration=contract_expiration,
-        trade_date=latest["Trade Date"],
-        settle=float(latest["Settle"]),
+        trade_date=trade_date,
+        settle=float(settle),
         open_interest=None if pd.isna(oi) else int(oi),
     )
 
@@ -122,17 +143,29 @@ class TermStructureSnapshot:
 
 
 def fetch_effective_sizing_quote(
-    as_of: Optional[date] = None, roll_window_trading_days: int = 5
+    as_of: Optional[date] = None,
+    roll_window_trading_days: int = 5,
+    *,
+    snapshot: Optional[TermStructureSnapshot] = None,
 ) -> Tuple[VixFuturesQuote, bool]:
     """The settle price for whichever contract should actually be used
     for hedge SIZING today — applies the 5-trading-day roll rule (see
     vix_futures_calendar.effective_sizing_contract), unlike
     fetch_term_structure()'s front/next, which deliberately stays on the
     pure calendar-nearest contracts for signal purposes regardless of
-    the roll decision. Returns (quote, rolled)."""
+    the roll decision. Pass the signal's snapshot to reuse its exact
+    settlement even if Cboe updates a file mid-run. Returns (quote, rolled).
+    """
     as_of = as_of or date.today()
     contract_exp, rolled = effective_sizing_contract(as_of, roll_window_trading_days)
-    quote = fetch_contract_settle(contract_exp)
+    if snapshot is None:
+        return fetch_contract_settle(contract_exp, as_of=as_of), rolled
+
+    quote = snapshot.next_month if rolled else snapshot.front_month
+    if quote.contract_expiration != contract_exp or quote.trade_date > as_of:
+        raise VixFuturesProviderError(
+            f"Snapshot does not match sizing contract {contract_exp} as of {as_of}"
+        )
     return quote, rolled
 
 
@@ -146,7 +179,12 @@ def fetch_term_structure(as_of: Optional[date] = None) -> TermStructureSnapshot:
     as_of = as_of or date.today()
     front_exp, next_exp = front_and_next_month_contracts(as_of)
 
-    front_quote = fetch_contract_settle(front_exp)
-    next_quote = fetch_contract_settle(next_exp)
+    front_quote = fetch_contract_settle(front_exp, as_of=as_of)
+    next_quote = fetch_contract_settle(next_exp, as_of=as_of)
+    if front_quote.trade_date != next_quote.trade_date:
+        raise VixFuturesProviderError(
+            f"VIX settlement dates differ as of {as_of}: "
+            f"{front_exp} traded {front_quote.trade_date}, {next_exp} traded {next_quote.trade_date}"
+        )
 
     return TermStructureSnapshot(front_month=front_quote, next_month=next_quote)
