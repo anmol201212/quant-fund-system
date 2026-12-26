@@ -6,6 +6,7 @@ from src.providers.vix_futures_provider import (
     VixFuturesProviderError,
     VixFuturesQuote,
     fetch_contract_settle,
+    fetch_effective_sizing_quote,
     fetch_term_structure,
 )
 
@@ -31,6 +32,32 @@ def _mock_response(text, status_ok=True):
 
 
 class TestFetchContractSettle(unittest.TestCase):
+    @patch("src.providers.vix_futures_provider.requests.get")
+    def test_weekend_uses_latest_prior_session_even_if_rows_are_unsorted(self, mock_get):
+        mock_get.return_value = _mock_response(
+            "Trade Date,Settle,Open Interest\n"
+            "2026-07-13,18.0,30\n2026-07-10,17.0,20\n2026-07-09,16.0,10\n"
+        )
+        quote = fetch_contract_settle(date(2026, 7, 22), as_of=date(2026, 7, 12))
+        self.assertEqual(quote.trade_date, date(2026, 7, 10))
+        self.assertEqual((quote.settle, quote.open_interest), (17.0, 20))
+
+    @patch("src.providers.vix_futures_provider.requests.get")
+    def test_no_session_by_cutoff_raises_instead_of_using_a_future_price(self, mock_get):
+        mock_get.return_value = _mock_response(REAL_CSV_SAMPLE)
+        with self.assertRaisesRegex(VixFuturesProviderError, "2026-04-19"):
+            fetch_contract_settle(date(2027, 1, 20), as_of=date(2026, 4, 19))
+
+    @patch("src.providers.vix_futures_provider.requests.get")
+    def test_invalid_settle_on_selected_date_does_not_fall_back_silently(self, mock_get):
+        for value in ("", "0", "-1", "inf", "missing"):
+            with self.subTest(value=value):
+                mock_get.return_value = _mock_response(
+                    f"Trade Date,Settle\n2026-07-13,17.0\n2026-07-14,{value}\n"
+                )
+                with self.assertRaisesRegex(VixFuturesProviderError, "2026-07-14"):
+                    fetch_contract_settle(date(2026, 7, 22), as_of=date(2026, 7, 14))
+
     @patch("src.providers.vix_futures_provider.requests.get")
     def test_returns_most_recent_row_using_settle_not_close(self, mock_get):
         # Real-data quirk regression: first row has Close=0.0000 but a
@@ -68,6 +95,31 @@ class TestFetchContractSettle(unittest.TestCase):
 
 
 class TestFetchTermStructure(unittest.TestCase):
+    @patch("src.providers.vix_futures_provider.requests.get")
+    def test_later_settlements_cannot_reverse_a_historical_signal(self, mock_get):
+        # July 14 and final settlements from Cboe VX_2026-07-22 and VX_2026-08-19.
+        # Comparing the final rows would report backwardation on July 14.
+        mock_get.side_effect = [
+            _mock_response("Trade Date,Settle\n2026-07-14,17.3067\n2026-07-22,17.22\n"),
+            _mock_response("Trade Date,Settle\n2026-07-14,18.5165\n2026-08-19,15.29\n"),
+        ]
+        as_of = date(2026, 7, 14)
+        snapshot = fetch_term_structure(as_of)
+
+        self.assertEqual(snapshot.front_month.trade_date, as_of)
+        self.assertEqual(snapshot.next_month.trade_date, as_of)
+        self.assertEqual(snapshot.term_structure_signal, "contango")
+        self.assertAlmostEqual(snapshot.roll_yield_pct, (18.5165 / 17.3067 - 1) * 100)
+
+    @patch("src.providers.vix_futures_provider.requests.get")
+    def test_mismatched_sessions_do_not_produce_a_signal(self, mock_get):
+        mock_get.side_effect = [
+            _mock_response("Trade Date,Settle\n2026-07-14,17.0\n"),
+            _mock_response("Trade Date,Settle\n2026-07-13,18.0\n"),
+        ]
+        with self.assertRaisesRegex(VixFuturesProviderError, "2026-07-14.*2026-07-13"):
+            fetch_term_structure(date(2026, 7, 14))
+
     @patch("src.providers.vix_futures_provider.fetch_contract_settle")
     @patch("src.providers.vix_futures_provider.front_and_next_month_contracts")
     def test_contango_when_next_month_priced_higher(self, mock_contracts, mock_fetch):
@@ -99,6 +151,28 @@ class TestFetchTermStructure(unittest.TestCase):
 
 
 class TestFetchEffectiveSizingQuote(unittest.TestCase):
+    @patch("src.providers.vix_futures_provider.requests.get")
+    def test_cannot_reuse_a_future_snapshot_for_an_earlier_run(self, mock_get):
+        mock_get.return_value = _mock_response("Trade Date,Settle\n2026-07-14,17.0\n")
+        snapshot = fetch_term_structure(date(2026, 7, 14))
+        with self.assertRaises(VixFuturesProviderError):
+            fetch_effective_sizing_quote(date(2026, 7, 13), snapshot=snapshot)
+
+    @patch("src.providers.vix_futures_provider.requests.get")
+    def test_roll_reuses_the_same_session_without_a_third_download(self, mock_get):
+        mock_get.side_effect = [
+            _mock_response("Trade Date,Settle\n2026-07-15,16.55\n"),
+            _mock_response("Trade Date,Settle\n2026-07-15,18.05\n2026-07-16,18.51\n"),
+        ]
+        as_of = date(2026, 7, 15)
+        snapshot = fetch_term_structure(as_of)
+        quote, rolled = fetch_effective_sizing_quote(as_of, snapshot=snapshot)
+
+        self.assertTrue(rolled)
+        self.assertIs(quote, snapshot.next_month)
+        self.assertEqual(quote.settle, 18.05)
+        self.assertEqual(mock_get.call_count, 2)
+
     @patch("src.providers.vix_futures_provider.fetch_contract_settle")
     @patch("src.providers.vix_futures_provider.effective_sizing_contract")
     def test_uses_effective_contract_and_returns_rolled_flag(self, mock_effective, mock_fetch):
@@ -107,13 +181,11 @@ class TestFetchEffectiveSizingQuote(unittest.TestCase):
             date(2026, 8, 19), date(2026, 7, 14), settle=18.73, open_interest=50
         )
 
-        from src.providers.vix_futures_provider import fetch_effective_sizing_quote
-
         quote, rolled = fetch_effective_sizing_quote(as_of=date(2026, 7, 15))
 
         self.assertTrue(rolled)
         self.assertEqual(quote.contract_expiration, date(2026, 8, 19))
-        mock_fetch.assert_called_once_with(date(2026, 8, 19))
+        mock_fetch.assert_called_once_with(date(2026, 8, 19), as_of=date(2026, 7, 15))
 
 
 if __name__ == "__main__":
