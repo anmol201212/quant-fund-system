@@ -75,7 +75,7 @@ def run(conn, as_of=None) -> dict:
 
     selected_put = select_spy_hedge_put(as_of=as_of)  # raises OptionsProviderError on failure — never a fake put
     term_structure = fetch_term_structure(as_of=as_of)  # pure calendar front/next, for the signal itself
-    sizing_quote, rolled = fetch_effective_sizing_quote(as_of=as_of)  # roll-aware, for the price actually used
+    sizing_quote, rolled = fetch_effective_sizing_quote(as_of=as_of, snapshot=term_structure)
 
     spy_prices = fetch_spy_price_series(conn, as_of=as_of)
     spy_returns = daily_returns_pct(spy_prices)
